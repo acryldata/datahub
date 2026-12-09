@@ -1536,13 +1536,16 @@ def test_data_contract_urn_prefix_needs_id_mode(
         _make_source(tmp_path, **overrides)
 
 
-def _physical_first_source(tmp_path: pathlib.Path, body: str) -> ODCSSource:
+def _physical_first_source(
+    tmp_path: pathlib.Path, body: str, **overrides: Any
+) -> ODCSSource:
     contract_file = _write(tmp_path / "c.odcs.yaml", body)
     return _make_source(
         tmp_path,
         path=str(contract_file),
         data_contract_urn="id",
         bind_to_physical_dataset=True,
+        **overrides,
     )
 
 
@@ -2341,6 +2344,61 @@ def test_unreadable_term_state_commits_no_term_state(tmp_path: pathlib.Path) -> 
     assert src.state_provider.cur_checkpoints.get(src._term_state.job_id) is None
 
 
+def test_a_cleared_description_isnt_kept_when_its_table_cannot_be_checked(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The run can't check the table, so it keeps what an earlier run wrote
+    there, but not the description it has just removed."""
+    graph = _graph_with_table_contracts({})
+    graph.exists.side_effect = RuntimeError("gms hiccup")
+    contract_file = _write(tmp_path / "c.odcs.yaml", _VALID_CONTRACT_BODY)
+    config = ODCSSourceConfig.model_validate(
+        {
+            "path": str(contract_file),
+            "data_contract_urn": "id",
+            "bind_to_physical_dataset": True,
+            "stateful_ingestion": {"enabled": True, "remove_stale_metadata": True},
+        }
+    )
+    ctx = PipelineContext(run_id="test", pipeline_name="odcs-test")
+    ctx.graph = graph
+    src = ODCSSource(config=config, ctx=ctx)
+    description = TermTarget(
+        entity_urn=_PHYSICAL_URN,
+        attribution="urn:li:dataContract:test-contract-1/t",
+        aspect="documentation",
+    )
+
+    def last_checkpoint(job_id: Any, state_class: Any) -> Any:
+        if state_class is not ODCSTermCheckpointState:
+            return None
+        return Checkpoint(
+            job_name=job_id,
+            pipeline_name="odcs-test",
+            run_id="earlier",
+            state=ODCSTermCheckpointState(targets=[description]),
+        )
+
+    with patch.object(
+        src.state_provider, "get_last_checkpoint", side_effect=last_checkpoint
+    ):
+        workunits = list(src.get_workunits_internal())
+
+    removals = [
+        op
+        for wu in workunits
+        if isinstance(wu.metadata, MetadataChangeProposalClass)
+        and wu.metadata.aspectName == "documentation"
+        and wu.metadata.entityUrn == _PHYSICAL_URN
+        and wu.metadata.aspect is not None
+        for op in json.loads(wu.metadata.aspect.value)["patch"]
+        if op["op"] == "remove"
+    ]
+    assert len(removals) == 1
+    assert any(i.title == "ODCS description removed" for i in src.report.infos)
+    assert description not in src._term_state.recorded_targets()
+
+
 def test_classification_terms_replace_derived_terms(tmp_path: pathlib.Path) -> None:
     body = _VALID_CONTRACT_BODY.replace(
         "        logicalType: number\n",
@@ -2702,7 +2760,8 @@ def test_terms_stay_when_remove_stale_metadata_is_off(tmp_path: pathlib.Path) ->
     assert _OTHER_TABLE not in _term_patches(workunits)
     assert dropped in src._term_state.recorded_targets()
     assert any(
-        i.title == "ODCS glossary terms not removed: remove_stale_metadata is off"
+        i.title == "ODCS glossary terms and descriptions not removed: "
+        "remove_stale_metadata is off"
         for i in src.report.infos
     )
 
@@ -2765,6 +2824,47 @@ def test_terms_on_a_table_this_run_never_looked_up_are_checked_first(
     # The column's own table is the one checked.
     assert table_reads == [[_OTHER_TABLE]]
     assert dropped.entity_urn not in _term_patches(workunits)
+    assert (dropped in src._term_state.recorded_targets()) is kept
+    assert any(i.title == info for i in src.report.infos)
+
+
+@pytest.mark.parametrize(
+    "exists, kept, info",
+    [
+        (True, False, "ODCS description removed"),
+        (False, False, "ODCS description not removed: the table is not in DataHub"),
+        (None, True, "ODCS description not removed: the table could not be checked"),
+    ],
+    ids=["present", "missing", "lookup-failed"],
+)
+def test_a_dropped_description_is_removed_only_from_a_table_that_exists(
+    tmp_path: pathlib.Path, exists: Optional[bool], kept: bool, info: str
+) -> None:
+    """As for terms, a patch would bring a missing table back as a bare entity."""
+    graph = _graph_with_table_contracts({})
+
+    def get_entities(entity_name: str, urns: List[str], aspects: List[str]) -> Any:
+        if aspects != ["datasetKey"]:
+            return {}
+        if exists is None:
+            raise RuntimeError("gms hiccup")
+        return {} if not exists else {u: {"datasetKey": (None, None)} for u in urns}
+
+    graph.get_entities.side_effect = get_entities
+    dropped = TermTarget(
+        entity_urn=_OTHER_TABLE,
+        attribution="urn:li:dataContract:gone/t",
+        aspect="documentation",
+    )
+    src, workunits = _stateful_term_source(tmp_path, graph, [dropped])
+
+    on_table = [
+        wu
+        for wu in workunits
+        if getattr(wu.metadata, "entityUrn", None) == _OTHER_TABLE
+    ]
+    removals = [op for op in _documentation_ops(on_table) if op["op"] == "remove"]
+    assert len(removals) == (1 if exists else 0)
     assert (dropped in src._term_state.recorded_targets()) is kept
     assert any(i.title == info for i in src.report.infos)
 
@@ -5534,6 +5634,204 @@ def test_git_contracts_link_to_their_file(tmp_path: pathlib.Path) -> None:
     }
 
 
+def _bound_assertion_urns(
+    tmp_path: pathlib.Path, rule_yaml: str, **overrides: Any
+) -> Set[str]:
+    body = _VALID_CONTRACT_BODY.replace(
+        "          - id: t_id_no_nulls\n            metric: nullValues\n            mustBe: 0\n",
+        rule_yaml,
+    )
+    src = _physical_first_source(tmp_path, body, **overrides)
+    return {
+        wu.metadata.entityUrn or ""
+        for wu in src.get_workunits_internal()
+        if isinstance(wu.metadata, MetadataChangeProposalWrapper)
+        and isinstance(info := wu.metadata.aspect, AssertionInfoClass)
+        and (
+            info.fieldAssertion is not None
+            or info.customAssertion is not None
+            or info.sqlAssertion is not None
+        )
+    }
+
+
+def test_bound_rule_without_id_keeps_its_urn_through_a_rename(
+    tmp_path: pathlib.Path,
+) -> None:
+    first = _bound_assertion_urns(
+        tmp_path / "a",
+        "          - name: no nulls\n            metric: nullValues\n            mustBe: 0\n",
+    )
+    renamed = _bound_assertion_urns(
+        tmp_path / "b",
+        "          - name: id is always set\n            description: renamed\n"
+        "            metric: nullValues\n            mustBe: 0\n",
+    )
+    changed = _bound_assertion_urns(
+        tmp_path / "c",
+        "          - name: no nulls\n            metric: nullValues\n            mustBeLessThan: 5\n",
+    )
+
+    assert first and first == renamed
+    assert changed and changed != first
+
+
+_NO_NULLS = "            metric: nullValues\n            mustBe: 0\n"
+_UNIQUE = "            metric: duplicateValues\n            mustBe: 0\n"
+
+
+def test_bound_rules_without_id_keep_their_urns_when_reordered(
+    tmp_path: pathlib.Path,
+) -> None:
+    forward = _bound_assertion_urns(
+        tmp_path / "a",
+        "          - name: a\n" + _NO_NULLS + "          - name: b\n" + _UNIQUE,
+    )
+    reversed_ = _bound_assertion_urns(
+        tmp_path / "b",
+        "          - name: b\n" + _UNIQUE + "          - name: a\n" + _NO_NULLS,
+    )
+
+    assert len(forward) == 2
+    assert forward == reversed_
+
+
+def test_bound_rules_without_id_that_repeat_a_check_keep_separate_urns(
+    tmp_path: pathlib.Path,
+) -> None:
+    single = _bound_assertion_urns(
+        tmp_path / "a", "          - name: id not null (warn)\n" + _NO_NULLS
+    )
+    rules = (
+        "          - name: id not null (warn)\n            severity: warning\n"
+        + _NO_NULLS
+        + "          - name: id not null (block)\n            severity: error\n"
+        + _NO_NULLS
+    )
+    body = _VALID_CONTRACT_BODY.replace(
+        "          - id: t_id_no_nulls\n            metric: nullValues\n            mustBe: 0\n",
+        rules,
+    )
+    src = _physical_first_source(tmp_path / "b", body)
+    urns = {
+        wu.metadata.entityUrn or ""
+        for wu in src.get_workunits_internal()
+        if isinstance(wu.metadata, MetadataChangeProposalWrapper)
+        and isinstance(info := wu.metadata.aspect, AssertionInfoClass)
+        and (info.fieldAssertion is not None or info.customAssertion is not None)
+    }
+
+    # Neither replaces the other, and the first keeps the urn it has alone.
+    assert len(urns) == 2
+    assert single < urns
+    warnings = [
+        w
+        for w in src.report.warnings
+        if w.title == "ODCS quality rules without an id that repeat a check"
+    ]
+    assert len(warnings) == 1
+    assert any("id not null (block)" in c for c in warnings[0].context)
+
+
+def test_bound_rule_key_ignores_annotations_and_equivalent_spellings(
+    tmp_path: pathlib.Path,
+) -> None:
+    plain = _bound_assertion_urns(tmp_path / "a", "          - " + _NO_NULLS.lstrip())
+    annotated = _bound_assertion_urns(
+        tmp_path / "b",
+        "          - severity: error\n            tags: [pii]\n"
+        "            customProperties:\n              - property: team\n"
+        "                value: core\n" + _NO_NULLS,
+    )
+    respelled = _bound_assertion_urns(
+        tmp_path / "c",
+        "          - rule: nullValues\n            type: Library\n"
+        "            unit: Percent\n            method: sql\n            mustBe: 0.0\n",
+    )
+
+    assert plain and plain == annotated == respelled
+
+
+@pytest.mark.parametrize(
+    "rule, unit_matters",
+    [
+        ("          - metric: nullValues\n            mustBeLessThan: 5\n", True),
+        (
+            "          - metric: duplicateValues\n            mustBe: 0\n"
+            "            arguments:\n              properties: [id, other]\n",
+            True,
+        ),
+        (
+            "          - metric: nullValues\n            mustBe: 0\n"
+            "            arguments:\n              properties: [id]\n",
+            False,
+        ),
+        ("          - metric: duplicateValues\n            mustBe: 0\n", False),
+        (
+            "          - metric: invalidValues\n            mustBe: 0\n"
+            "            arguments:\n              validValues: [a, b]\n",
+            False,
+        ),
+        (
+            "          - metric: invalidValues\n            mustBeLessOrEqualTo: 5\n"
+            "            arguments:\n              validValues: [a, b]\n",
+            True,
+        ),
+        (
+            "          - type: sql\n            query: SELECT COUNT(*) FROM {object}\n"
+            "            mustBe: 0\n",
+            False,
+        ),
+        ("          - type: text\n            description: ids are unique\n", False),
+    ],
+)
+def test_bound_rule_key_has_the_unit_only_where_the_check_uses_it(
+    tmp_path: pathlib.Path, rule: str, unit_matters: bool
+) -> None:
+    rows = _bound_assertion_urns(tmp_path / "a", rule)
+    percent = _bound_assertion_urns(
+        tmp_path / "b", rule + "            unit: percent\n"
+    )
+
+    assert rows and percent
+    assert (rows != percent) is unit_matters
+
+
+def test_bound_rule_key_ignores_a_blank_implementation(tmp_path: pathlib.Path) -> None:
+    rule = "          - " + _NO_NULLS.lstrip()
+    plain = _bound_assertion_urns(tmp_path / "a", rule)
+    blank = _bound_assertion_urns(
+        tmp_path / "b", rule + "            implementation: ' '\n"
+    )
+
+    assert plain and plain == blank
+
+
+def test_bound_text_rules_without_id_are_keyed_on_their_text(
+    tmp_path: pathlib.Path,
+) -> None:
+    urns = _bound_assertion_urns(
+        tmp_path,
+        "          - type: text\n            description: ids are never reused\n"
+        "          - type: text\n            implementation: '  '\n"
+        "            description: ids are increasing\n",
+    )
+
+    assert len(urns) == 2
+
+
+def test_bound_rules_without_id_differ_per_table(tmp_path: pathlib.Path) -> None:
+    rule = "          - " + _NO_NULLS.lstrip()
+    prod = _bound_assertion_urns(tmp_path / "a", rule)
+    dev = _bound_assertion_urns(
+        tmp_path / "b",
+        rule,
+        server_overrides=[{"server": "prod-postgres", "env": "DEV"}],
+    )
+
+    assert prod and dev and prod != dev
+
+
 @pytest.mark.parametrize(
     "graph_kind", ["none", "without-field", "error"], ids=lambda kind: kind
 )
@@ -5759,6 +6057,70 @@ def test_file_outside_the_checkout_has_no_link(tmp_path: pathlib.Path) -> None:
     assert _external_urls(workunits) == _NO_LINKS
 
 
+def _documentation_ops(workunits: List) -> List[Dict[str, Any]]:
+    ops = []
+    for wu in workunits:
+        raw = wu.metadata
+        if isinstance(raw, MetadataChangeProposalWrapper) or (
+            getattr(raw, "aspectName", None) != "documentation"
+        ):
+            continue
+        ops.extend(json.loads(raw.aspect.value)["patch"])
+    return ops
+
+
+def test_bound_table_gets_the_contract_description_attributed(
+    tmp_path: pathlib.Path,
+) -> None:
+    body = _VALID_CONTRACT_BODY.replace(
+        "    physicalName: t\n",
+        "    physicalName: t\n    description: One row per order.\n",
+    )
+    src = _physical_first_source(tmp_path, body)
+    [op] = _documentation_ops(list(src.get_workunits_internal()))
+
+    assert op["op"] == "add"
+    assert op["value"]["documentation"].startswith("One row per order.")
+    assert (
+        op["value"]["attribution"]["source"] == "urn:li:dataContract:test-contract-1/t"
+    )
+    # The same commit-independent detail as the contract's terms, so a new
+    # commit alone rewrites no descriptions.
+    assert op["value"]["attribution"]["sourceDetail"] == {
+        "odcs.id": "test-contract-1",
+        "odcs.file": "c.odcs.yaml",
+        "odcs.version": "1.0.0",
+    }
+
+
+def test_descriptions_without_stateful_ingestion_say_they_stay(
+    tmp_path: pathlib.Path,
+) -> None:
+    body = _VALID_CONTRACT_BODY.replace(
+        "    physicalName: t\n",
+        "    physicalName: t\n    description: One row per order.\n",
+    )
+    src = _physical_first_source(tmp_path, body)
+    list(src.get_workunits_internal())
+
+    assert src.report.physical_descriptions_written
+    assert any(
+        i.title == "ODCS glossary terms and descriptions are only removed with "
+        "stateful ingestion"
+        for i in src.report.infos
+    )
+
+
+def test_bound_table_without_a_description_clears_the_contracts_entry(
+    tmp_path: pathlib.Path,
+) -> None:
+    src = _physical_first_source(tmp_path, _VALID_CONTRACT_BODY)
+    [op] = _documentation_ops(list(src.get_workunits_internal()))
+
+    assert op["op"] == "remove"
+    assert "urn:li:dataContract:test-contract-1~1t" in op["path"]
+
+
 @pytest.mark.parametrize(
     "url, expected",
     [
@@ -5777,3 +6139,15 @@ def test_file_outside_the_checkout_has_no_link(tmp_path: pathlib.Path) -> None:
 )
 def test_locator_urls_drop_userinfo_query_and_fragment(url: str, expected: str) -> None:
     assert odcs_source._locator_url(url) == expected
+
+
+def test_checkpoint_from_before_descriptions_reads_as_term_targets() -> None:
+    state = ODCSTermCheckpointState.model_validate(
+        {
+            "targets": [
+                {"entity_urn": _PHYSICAL_URN, "attribution": "urn:li:dataContract:c"}
+            ]
+        }
+    )
+
+    assert [target.aspect for target in state.targets] == ["glossaryTerms"]

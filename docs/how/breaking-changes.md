@@ -15,6 +15,40 @@ the one you are on and the one you are moving to, not just the target.
 
 ## Next
 
+### DataHub's MCP server is on by default (`MCP_SERVER_ENABLED`)
+
+**Affected:** deployments that upgrade GMS to v1.10.0 without setting `MCP_SERVER_ENABLED`.
+
+**Now:** `MCP_SERVER_ENABLED` defaults to `true` on GMS, so the UI shows the MCP settings page under
+Settings and the Connect AI Tools home page module, and `datahub-ai-service` serves `/mcp`. Quickstart
+runs `datahub-ai-service`, so MCP works there with no extra steps. The Helm chart sets the variable
+itself, from `global.datahub.ai.enabled` and `global.datahub.ai.mcpServer.enabled`, so this default
+does not change a Helm install.
+
+**What to do:** if you deploy GMS yourself and don't run `datahub-ai-service`, either run it or set
+`MCP_SERVER_ENABLED=false` on GMS, so the UI doesn't offer an MCP address that nothing serves. Admins
+can also turn MCP off without a restart in Settings.
+
+### SQLMesh: external models with variables in their names get new URNs ([#22049](https://github.com/datahub-project/datahub/pull/22049))
+
+**Affected:** SQLMesh ingestion of external models whose names use SQLMesh variables, such as
+`my_db.@{src_schema}.@{src_table}`.
+
+**Before:** the dataset was named with the variables as written (e.g. `my_db.@{src_schema}.@{src_table}`),
+together with a warehouse sibling that no warehouse connector emits, and models that read the table
+didn't link to it.
+
+**Now:** the name is rendered with the variables of the model's gateway and repo (e.g.
+`my_db.my_schema.events`), so the
+external model is the table it stands for and its dependents' lineage reaches it. `model_name_pattern`
+matches this rendered name too, so allow or deny patterns written against `@{...}` names must be
+updated to the rendered names.
+
+**What to do:** nothing for new runs. With stateful ingestion's stale-metadata removal on, the next run
+soft-deletes the old `@{...}` SQLMesh datasets. The warehouse-platform entries created next to them may
+stay; delete them if you want them gone. Anything added by hand to the old datasets (docs, owners, tags)
+has to be added to the new ones.
+
 ### PATCH on aspects without a patch template ([#21463](https://github.com/datahub-project/datahub/pull/21463))
 
 Aspects without a built-in patch template now accept JSON Patch (RFC 6902) operations, where a
@@ -97,6 +131,23 @@ are reported as before (`NO_OP` in primary storage, `TRACE_NOT_IMPLEMENTED` in s
 detected. For Java code: `TraceIdGenerator.getTimestampMillis` has returned a nullable `Long` since v1.5.0
 ([#16577](https://github.com/datahub-project/datahub/pull/16577)); this release doesn't change it.
 
+### API tracing: a trace ID from outside DataHub no longer becomes the trace ID of the request ([#22001](https://github.com/datahub-project/datahub/pull/22001))
+
+**Affected:** callers that send a W3C `traceparent` header to DataHub APIs and expect the trace ID back, for
+example a service mesh or an OpenTelemetry-instrumented client, and tooling that then looks up the write by that ID.
+
+**Before:** DataHub continued the caller's trace and returned the caller's trace ID in the `traceparent` response
+header and in `telemetryTraceId`. The Trace API could not locate such writes by time, so failed writes stayed
+`UNKNOWN` and `ASYNC_WAIT` could wait up to its `wait_timeout`.
+
+**Now:** by default DataHub starts a new trace with a DataHub-issued trace ID and links it to the caller's span.
+Read the trace ID from the `traceparent` response header or `telemetryTraceId` instead of reusing your own. Trace
+IDs that DataHub issued with a timestamp within ±1 hour of server time, such as those the web UI sends, still
+continue; older or more skewed IDs are linked onto a new trace instead.
+
+**To keep the old behavior:** set `TRACE_INGRESS_PARENT_MODE=honor`. The Trace API limits for those IDs are
+described in [API Tracing](../advanced/api-tracing.md#trace-ids-from-outside-datahub).
+
 ### Dremio: glossary terms from Dremio tags no longer replace other terms on a dataset ([#21760](https://github.com/datahub-project/datahub/pull/21760))
 
 **Affected:** Dremio recipes where datasets have tags in Dremio. Each tag becomes a glossary term on the
@@ -152,6 +203,19 @@ is set to `false`.
 System update now writes version 20 of the shipped search templates. With Search V3 keyword reads on, a full-text search of four or more tokens runs `urn:li:searchTemplate:fulltext-plain` before `urn:li:searchTemplate:fulltext`. That template is `fulltext` with zero fuzzy edits, so none of its words get a typo-tolerant clause. If it finds a hit, the page is served from it and the fuzzy query does not run. A long query that also matched a near spelling of one of its words can therefore return fewer results than before, and its total can be smaller. A long query with no hit continues to `fulltext`, which matches near spellings as before. Lineage pages follow the same ladder. Scroll, browse, and queries of fewer than four tokens are unchanged.
 
 **Action:** none for the shipped templates. A custom template whose ladder reaches `light` also runs `fulltext-plain` for long queries.
+
+### CLI: `datahub datapack load` and `unload` stop with an error in more cases, and load records need this CLI version ([#21937](https://github.com/datahub-project/datahub/pull/21937))
+
+**Affected:** anyone who loads or unloads data packs with `datahub datapack`, especially from scripts.
+
+**Now:**
+
+- `datahub datapack unload` exits with an error when rolling back a load fails. Before, it could exit as if it had succeeded. The loads it did not roll back stay recorded, so you can run `unload` again to retry.
+- An unload without `--hard` keeps the pack's load record. The entities are soft-deleted, and `unload --hard` can still remove them later.
+- Load records written by this CLI version cannot be read by older versions. A downgraded CLI cannot unload packs that this version loaded. Running an older CLI's `load` for a pack that this version loaded replaces the load record, so the loads this version recorded can no longer be unloaded.
+- `datahub datapack load` checks every record before it writes anything. If a record in the pack's regular files refers to a kind of entity the server does not have, or this CLI cannot read it, the load stops without writing, and `load --dry-run` exits with an error. Before, the load wrote what the server accepted. Records whose entity type or aspect the server does not register are still dropped and counted, not stopped on, and a record this CLI cannot read in a Cloud-only file is sent as written with a warning.
+
+**Action:** make scripts that call `datahub datapack unload` or `datahub datapack load` (with or without `--dry-run`) handle a non-zero exit. Do not mix CLI versions for data packs on one machine. Unload packs before you downgrade the CLI, or upgrade it again to unload them. If a load now stops, fix the records it names, or move records that need DataHub Cloud into the pack's Cloud-only files.
 
 ### Search V2 entity indices are rebuilt once to drop stored embeddings
 
@@ -671,6 +735,51 @@ another parent, before deleting the parent. This applies to the UI, GraphQL, Ope
 Rest.li and the `datahub delete` CLI. A bulk delete that removes parents and children together may
 reject some parents on the first pass; run it again, or delete the children first. Rolling back an
 ingestion run is not affected.
+
+### Custom environments
+
+DataHub can now accept environment names beyond the built-in ones (`PROD`, `DEV`, `STG` and so
+on), such as `PERF` or `EU_PROD`. Administrators register them in **Settings > Environments**, and
+assets such as datasets, ML models, containers and pipelines can then use them. See
+[Custom Environment](../generated/metamodel/entities/customFabricType.md).
+
+The feature is off by default (`CUSTOM_FABRIC_TYPES_ENABLED=false`), and nothing changes until you
+turn it on: existing metadata needs no migration or reindex, and only the built-in environments are
+accepted. Turn it on only after every GMS and consumer runs this release, and only once you won't
+roll back below it.
+
+**Rolling back:**
+
+- If the feature was never turned on, you can roll back to an earlier release as usual.
+- Once custom environments are in use, an earlier release can't read or update the assets that use
+  them, so don't roll back below this release.
+
+Treat turning the feature on as a one-time step. If you turn it off again after custom environments
+are in use, writes to the assets that use them, including re-ingestion, are rejected until you turn
+it back on; those assets can still be read.
+
+The Java `FabricType` enum and the Python `FabricTypeClass` still list only the built-in
+environments. If your own code reads an asset's environment through them, a custom value reads as
+`$UNKNOWN` in Java; read the value as a string instead, for example with the `getEnv()` methods of
+the Java URN classes.
+
+### Misspelled environments in Spark and OpenLineage settings now fail instead of becoming a default
+
+This is a behaviour fix. The Spark lineage agent and DataHub's OpenLineage endpoint used to replace
+an unrecognized environment with a default and only logged a warning. A misspelled value such as
+`env = staging` (the built-in value is `STG`) became `PROD`, or, for a per-connection `env`, the
+job's environment, so lineage was recorded under the wrong environment and only the agent's log
+pointed at the mistake. Now the value is used as written, in uppercase, and DataHub rejects the
+metadata with an error that names the environment if it is neither a built-in environment nor a
+registered custom environment. If lineage from Spark or OpenLineage stops appearing after the
+upgrade, check these settings for a misspelled environment and correct it:
+
+- `spark.datahub.metadata.dataset.env`
+- `spark.datahub.metadata.dataset.connections."<namespace>".env`
+- `datahub.openlineage.env` and `datahub.openlineage.commonDatasetEnv` (OpenLineage endpoint)
+
+A value that isn't shaped like an environment name at all, such as one containing `-`, is still
+ignored as before and falls back to the default.
 
 ### Writes that fail validation are no longer reported as successful ([#21458](https://github.com/datahub-project/datahub/pull/21458))
 
@@ -1614,7 +1723,7 @@ Requirements:
 
   Either way, lineage from earlier runs remains in the plain arrays; the UI's lineage removal clears both and can be used if the duplication matters.
 
-- **(GMS / Split search clusters)** You can optionally send Search V2, Search V3, semantic, graph, timeseries, system-metadata, and usage traffic to named Elasticsearch/OpenSearch clusters. Routing defaults to `primary`; unknown cluster names fail at startup. Each cluster's shim auto-detect / `engineType` is independent of primary. Existing ES health routes (`/check/ready`, `/check/elastic`, `/debug/elastic`, `/health/detailed`) now require **all unique** configured clusters to be non-RED; probes are still cached (`HEALTH_CHECK_CACHE_DURATION_SECONDS`, default 5s). `/health` is unchanged (bootstrap only). Index names default to `INDEX_PREFIX` on every cluster; a non-blank `ELASTICSEARCH_CLUSTERS_*_INDEX_PREFIX` is used for **reads and writes** of families on that cluster. Blank overlay still inherits `INDEX_PREFIX` (or a custom `IndexPrefixResolver`). Single-cluster deploys need no new config. See the cluster and `ELASTICSEARCH_COMPONENT_CLUSTER_*` tables in [environment variables](../deploy/environment-vars.md).
+- **(GMS / Split search clusters)** You can optionally send Search V2, Search V3, semantic, graph, timeseries, system-metadata, and usage traffic to named Elasticsearch/OpenSearch clusters. Routing defaults to `primary`; unknown cluster names fail at startup. Each cluster's shim auto-detect / `engineType` is independent of primary. Existing ES health routes (`/check/ready`, `/debug/ready`, `/check/elastic`, `/debug/elastic`, `/health/detailed`) now require every unique configured cluster to pass a search probe instead of `GET /_cluster/health`. The probe runs a size-0 search against one DataHub index per cluster, so it needs only read access to that index, not the `cluster:monitor/health` permission that restricted roles lack. A cluster passes when that index's shards all respond and the search does not time out. Because the check looks only at that index, a cluster can pass while its overall status is RED for other indices, and a failed shard on that index fails the check. **Action:** none required. If you relied on these routes to detect a RED cluster, monitor cluster status separately. Probes are still cached (`HEALTH_CHECK_CACHE_DURATION_SECONDS`, default 5s). `/health` is unchanged (bootstrap only). Index names default to `INDEX_PREFIX` on every cluster; a non-blank `ELASTICSEARCH_CLUSTERS_*_INDEX_PREFIX` is used for **reads and writes** of families on that cluster. Blank overlay still inherits `INDEX_PREFIX` (or a custom `IndexPrefixResolver`). Single-cluster deploys need no new config. See the cluster and `ELASTICSEARCH_COMPONENT_CLUSTER_*` tables in [environment variables](../deploy/environment-vars.md).
 
 - #19162 **(Ingestion / Hex)** The Hex source's `queriedTables` lineage path now builds upstream dataset URNs through the same schema resolver as the SQL-cell path. Tier-1 and Tier-2 URNs agree by construction, so column lineage is no longer dropped on case mismatches with a Snowflake warehouse ingested using `convert_urns_to_lowercase: true`. BigQuery date-shard suffixes (`events_20240101` → `events_yyyymmdd`) are also folded. **Known limitation and action:** the resolver dialect-normalizes the `tableName` before probing DataHub, so on case-folding dialects (mssql, postgres, redshift) the author casing is lost before the probe runs. Snowflake and BigQuery are unaffected — Snowflake defaults to lowercase, BigQuery preserves case through the resolver. For mssql/postgres/redshift warehouses ingested with their source defaults (which preserve case), the Hex tier-1 edge is emitted lowercased (`mydb.dbo.orders`) while the warehouse URN kept its author casing (`MyDb.dbo.Orders`) — the edge dangles, and re-ingesting the warehouse does not fix it. There is no per-connection override yet; re-ingest the warehouse with `convert_urns_to_lowercase: true` to align them. The report exposes `queried_tables_unresolved_in_datahub` (count) and `queried_tables_unresolved_sample` (URNs) so the miss is diagnosable when `datahub-api` is configured (without it the counter stays at 0); `Column lineage dropped` warnings also fire when the SQL-cell URNs disagree with the tier-1 result.
 
