@@ -1,4 +1,5 @@
 #!/bin/bash
+exit 1 # negative test: GMS must fail to start
 
 source /usr/local/lib/datahub/wait_for_deps.sh
 
