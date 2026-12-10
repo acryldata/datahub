@@ -32,6 +32,7 @@ on:
       - "metadata model generate"
       - "Metadata Models Custom CI"
       - "metadata-io"
+      - "MFE runtime"
       - "Nightly Docker Test"
       - "OAuth Smoke Test"
       - "PR Title Check"
