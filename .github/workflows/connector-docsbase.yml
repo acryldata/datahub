@@ -116,13 +116,8 @@ jobs:
           ref: v${{ matrix.version }}
 
       # Toolchain versions come from the checked-out tag, not a hardcoded copy
-      # here: they move between releases (v1.7.0.11 went to Python 3.11 / JDK 25,
-      # and v1.7.0.12+ cannot install the [docs] extra on 3.10). A tag declares
-      # them in one of two places: an explicit java-version/python-version in
-      # documentation.yml (the job that runs docGen), or the defaults of the
-      # setup-toolchain composite action that documentation.yml uses from
-      # v1.7.0.20 on. An explicit value in documentation.yml wins over the
-      # action default.
+      # here: they move between releases. An explicit value in documentation.yml
+      # wins over the setup-toolchain action default.
       - name: Read this tag's docs toolchain versions
         id: toolchain
         run: |
