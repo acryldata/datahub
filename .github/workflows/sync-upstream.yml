@@ -1,49 +1,64 @@
-name: Sync Fork with Upstream
+name: Sync upstream master
 
 on:
-  # schedule:
-  #   # Run daily at 2 AM UTC
-  #   - cron: '0 2 * * *'
-  workflow_dispatch: # Manual trigger
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-master
+  cancel-in-progress: false
 
 jobs:
   sync:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      pull-requests: write
-
+    # Fork-only maintenance. Never sync upstream itself or other forks.
+    if: github.repository == 'acryldata/datahub' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
     steps:
-      - name: Sync fork with upstream
-        id: fork-sync
-        uses: tgymnich/fork-sync@v2.0.10
+      - name: Mint repository token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          token: ${{ secrets.PAT_FOR_UPSTREAM_SYNC_ACTION }}
-          base: test-sync-upstream
-          head: master
-          auto_approve: false
-          pr_title: "chore(sync): Sync fork with upstream master"
-          pr_message: |
-            This PR automatically syncs the test-sync-upstream branch with upstream datahub-project/datahub:master.
+          client-id: ${{ vars.UPSTREAM_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
 
-            **Note:** This is a TEST sync operation. If there are conflicts, this workflow will stop and require manual intervention.
-          merge_method: rebase
-        continue-on-error: false
+      - name: Merge upstream into master
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        shell: bash
+        run: |
+          exec >> "$GITHUB_STEP_SUMMARY"
+          echo '## Sync upstream master'
+          repo="repos/$GITHUB_REPOSITORY"
 
-      - name: Report sync failure
+          master_sha() {
+            gh api "$repo/git/ref/heads/master" | jq -er '.object.sha'
+          }
+
+          before=$(master_sha)
+          echo "Before: $before"
+          status=0
+          response=$(gh api -X POST "$repo/merge-upstream" -f branch=master) || status=$?
+          echo 'API response (merge_type and message)'
+          echo '```json'
+          printf '%s\n' "$response"
+          echo '```'
+          if (( status != 0 )); then
+            exit "$status"
+          fi
+          after=$(master_sha)
+          echo "After: $after"
+
+      - name: Explain recovery
         if: failure()
         run: |
-          echo "::error::Fork sync failed due to conflicts or other errors."
-          echo "::error::The sync operation has been stopped. Please resolve conflicts manually."
-          echo ""
-          echo "**Sync Status:** ❌ Failed"
-          echo "**Reason:** Conflicts detected or sync operation failed"
-          echo "**Action Required:** Manual intervention needed to resolve conflicts"
-          exit 1
-
-      - name: Report sync success
-        if: success()
-        run: |
-          echo "::notice::Fork sync completed successfully."
-          echo "**Sync Status:** ✅ Success"
-          echo "**Action:** PR created and merged automatically (no conflicts detected)"
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          **Sync failed.** For HTTP 409, open a manual upstream merge PR,
+          resolve conflicts and rerun after merging. Otherwise check the logs,
+          App credentials, repository permissions and master protection.
+          Check master before retrying in case only the final read failed.
+          SUMMARY
