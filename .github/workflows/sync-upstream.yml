@@ -2,7 +2,7 @@ name: Sync upstream master
 
 on:
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: "17 */2 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -15,7 +15,7 @@ jobs:
   sync:
     # Fork-only maintenance. Never sync upstream itself or other forks.
     if: github.repository == 'acryldata/datahub' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Mint repository token
         id: app
