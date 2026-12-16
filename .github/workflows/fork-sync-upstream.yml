@@ -1,0 +1,95 @@
+name: Sync upstream master
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-master
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Fork-only maintenance. Never sync upstream itself or other forks.
+    if: github.repository == 'acryldata/datahub' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mint repository token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.UPSTREAM_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      - name: Merge upstream into master
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          summary() {
+            tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          master_sha() {
+            gh api "$repo/git/ref/heads/master" | jq -er '.object.sha'
+          }
+
+          echo '## Sync upstream master' | summary
+          before=$(master_sha)
+          echo "Before: $before" | summary
+          status=0
+          response=$(gh api --include -X POST "$repo/merge-upstream" -f branch=master) || status=$?
+          code=$(awk 'NR == 1 && /^HTTP\// {print $2}' <<< "$response")
+          body=$(sed '1,/^\r*$/d' <<< "$response")
+          {
+            echo "API response (HTTP ${code:-unavailable})"
+            echo '```json'
+            printf '%s\n' "$body"
+            echo '```'
+          } | summary
+
+          if (( status != 0 )) || [[ "$code" != 200 ]]; then
+            code=${code:-unavailable}
+            message=$(jq -r '.message // empty' <<< "$body" || true)
+            message=${message:-See gh diagnostics in the log}
+            # Escape workflow command data before annotating the run.
+            message=${message//'%'/'%25'}
+            message=${message//$'\r'/'%0D'}
+            message=${message//$'\n'/'%0A'}
+            echo "::error::merge-upstream failed (HTTP $code): $message"
+            case "$code" in
+              409) echo 'Conflict. Open a manual merge PR, resolve conflicts and rerun after merging.' ;;
+              422) echo 'Sync rejected. Check the response, branch name and App Workflows write permission.' ;;
+              *) echo 'Check API availability, App access and master branch protection.' ;;
+            esac | summary
+            exit 1
+          fi
+
+          after=$(master_sha)
+          echo "After: $after" | summary
+          merge_type=$(jq -er '.merge_type' <<< "$body")
+          echo "merge_type: $merge_type" | summary
+          case "$merge_type" in
+            merge|fast-forward) ;;
+            none)
+              if [[ "$after" != "$before" ]]; then
+                echo 'Unexpected master change during a no-op sync. Check concurrent pushes.' | summary
+                exit 1
+              fi
+              ;;
+            *)
+              echo 'Unexpected merge_type. Check the API response.' | summary
+              exit 1
+              ;;
+          esac
+
+      - name: Explain recovery
+        if: failure()
+        run: |
+          echo '**Sync failed.** Check the failed step and verify master before retrying.' | tee -a "$GITHUB_STEP_SUMMARY"
