@@ -243,6 +243,54 @@ Links are affected the same way, without attribution: `add_institutional_memory`
 
 **Action:** none, unless code relied on the old order or on the number of requests `build()` returns.
 
+### Power BI: opt-in OneLake lineage for Fabric Lakehouse and Warehouse SQL endpoints ([#20884](https://github.com/datahub-project/datahub/pull/20884))
+
+**Before:** a semantic-model table (or Dataflow Gen2 entity) that reads a Microsoft Fabric
+Lakehouse or Warehouse through its SQL analytics endpoint (an M query calling
+`Sql.Database("<endpoint>.datawarehouse.fabric.microsoft.com", ...)`) got its upstream lineage edge
+on a generic SQL Server (`mssql`) dataset.
+
+**Now:** nothing changes by default. With the new `extract_fabric_endpoint_lineage: true`, the edge
+lands on the OneLake table (`fabric-onelake` platform, the URN the OneLake connector emits). The
+flag works in both `metadata_api_mode` settings, because the admin scan also lists the workspace's
+Lakehouses and Warehouses. When you turn it on, with the default `incremental_lineage: false`, the
+edge is rewritten in place on the next run; no entity is deleted, but the old `mssql` dataset the
+edge pointed at no longer receives lineage from Power BI. With `incremental_lineage: true`, the new
+OneLake upstream is added while the old `mssql` upstream stays, so run once with
+`incremental_lineage: false` or remove the old upstream by hand. Endpoints that cannot be matched to
+a Lakehouse or Warehouse of the same workspace keep their `mssql` edge and are reported as warnings.
+The OneLake edge is kept even if you narrowed `dataset_type_mapping` to leave out SQL Server, the
+same as DirectLake lineage, so a table that had no upstream edge under such a mapping now gets one.
+
+**Action:** none unless you turn on `extract_fabric_endpoint_lineage`. If you do, ingest the Fabric
+items with the OneLake connector so the new edge lands on an existing dataset, and map the workspace id in `server_to_platform_instance` if that source sets a platform
+instance. By default Power BI lowercases lineage URNs while the OneLake connector keeps schema,
+table and column casing, so if those names use mixed case, add the pipeline-level
+`flags.auto_resolve_lineage_urns` with `platform: fabric-onelake` to the Power BI ingestion recipe
+(see [Lineage URN casing](../../metadata-ingestion/docs/dev_guides/lineage_urn_casing.md)). It reconciles both table and column
+references with the OneLake datasets already in DataHub. Setting `convert_urns_to_lowercase: true`
+in the OneLake ingestion recipe aligns the table-level edges, but it also lowercases that connector's
+column names (column-level edges from Power BI keep the source's column casing) and re-keys datasets
+it already ingested. Setting `convert_lineage_urns_to_lowercase: false` in the Power BI recipe only
+covers table navigations and DirectLake, not SQL queries.
+
+### Power BI: page and tile charts list only the tables they read ([#20885](https://github.com/datahub-project/datahub/pull/20885))
+
+**Before:** with `extract_report_field_usage` enabled, a report page chart and a tile pinned from a
+report listed every table of the semantic model as an input.
+
+**Now:** with `extract_report_field_usage` enabled, a page chart and a tile pinned from a report list
+as inputs only the model tables their fields read, so chart-to-table lineage edges to tables those
+charts do not read are removed on the next run. Only tables emitted in the same run count, so a
+model left out by `filter_dataset_endorsements` gives its charts no table inputs. Two new flags,
+both off by default and usable in either `metadata_api_mode`, add more: `name_untitled_tiles` names
+an untitled tile `Tile <n>` after its 1-based position in the dashboard's tile list, and
+`extract_report_page_urls` links each report page chart to the page in the Power BI service.
+
+**Action:** none if you do not use `extract_report_field_usage`. If you turn on
+`name_untitled_tiles`, note that reordering a dashboard's tiles can rename its untitled tiles; the
+chart URNs do not change.
+
 ### Qlik Sense on-prem: QVD paths with reload variables or wildcards become pattern datasets ([#22160](https://github.com/datahub-project/datahub/pull/22160))
 
 **Before:** a QVD path whose folders or file name hold variables set at reload, such as
@@ -1709,6 +1757,7 @@ option only accepts `s3://` path specs.
 - [#21311](https://github.com/datahub-project/datahub/pull/21311) **(Ingestion / Azure AD)** Users disabled in Azure AD are now ingested as suspended and can't sign in to DataHub. User country now comes from `usageLocation` instead of the mobile phone number. An `azure_ad_response_to_username_attr` that isn't a Graph user property now fails the run. **Action:** before upgrading, check that no one who still needs DataHub access is disabled in Azure AD.
 
 - [#20842](https://github.com/datahub-project/datahub/pull/20842) **(Ingestion / Power BI)** Column-level lineage now follows the same `dataset_type_mapping` filter as table-level lineage, in both `metadata_api_mode` settings. If you narrowed `dataset_type_mapping` to fewer platforms than the default, a Power BI column no longer gets a lineage edge to a column of an upstream table that the mapping excludes; before, the column edge was emitted even though the table edge was not. Duplicate column-level edges, which were emitted once per upstream table of a Power BI table, are also removed. **Action:** none unless you relied on column lineage to platforms you left out of `dataset_type_mapping`; add those platforms to the mapping to keep it. The dropped edges disappear on the next run.
+- [#20876](https://github.com/datahub-project/datahub/pull/20876) **(Ingestion / Power BI)** Column-level lineage no longer links a warehouse column to a Power BI _calculated column_ (a column defined by a DAX expression) of the same name, in both `admin_scan` and `workspace_apis` modes; such columns are computed inside the semantic model and the previous edge pointed at a column the warehouse never feeds. For semantic models read through `metadata_api_mode: workspace_apis`, column lineage now follows each column's TMDL `sourceColumn`, so a field renamed in the model points at its real upstream column instead of a same-named one. Native-SQL column lineage likewise drops edges into Power BI columns that are not source columns of the table, such as calculated columns or columns the model removed; they are counted in the report as `cll_dropped_not_a_source_column`. **Action:** none unless you relied on those edges. With the default `incremental_lineage: false` the dropped edges disappear on the next run; with `incremental_lineage: true` they stay, so run once with `incremental_lineage: false` or remove them by hand.
 
 - [#21272](https://github.com/datahub-project/datahub/pull/21272) **(GMS / Semantic search / AWS Bedrock)** When `BEDROCK_EMBEDDING_AWS_REGION` is not set, GMS now calls Bedrock for embeddings in `BEDROCK_AWS_REGION` if that is set, otherwise in `AWS_REGION`, instead of always `us-west-2`. `us-west-2` remains the default when none of the three is set. This only affects deployments that use the `aws-bedrock` embedding provider. Installs that turn on Bedrock through the Helm chart are not affected, because the chart sets `BEDROCK_EMBEDDING_AWS_REGION`. On EKS, IRSA and Pod Identity set `AWS_REGION` to the cluster's region, so a deployment can move even when nobody set the region. A document ingestion recipe that pins `aws_region: us-west-2` in its own Bedrock embedding config can fail the server check with "AWS region mismatch" once the server moves, so update that recipe too. **Action:** if Bedrock must stay in `us-west-2` while `BEDROCK_AWS_REGION` or `AWS_REGION` points elsewhere, set `BEDROCK_EMBEDDING_AWS_REGION=us-west-2`.
 
