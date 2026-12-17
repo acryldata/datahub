@@ -47,6 +47,7 @@ jobs:
         env:
           TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
           TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+          UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
           RELEASE_SKIP_TEST: "true"
         run: |
           cd metadata-ingestion-modules/airflow-plugin

@@ -37,6 +37,7 @@ jobs:
         env:
           TWINE_USERNAME: ${{ secrets.TWINE_USERNAME }}
           TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+          UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
         run: |
           cd datahub-actions
           RELEASE_VERSION=${{ needs.setup.outputs.tag }} ./scripts/release.sh

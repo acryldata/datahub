@@ -1,0 +1,5 @@
+# Build-time constraints for source distributions that uv compiles in CI (UV_BUILD_CONSTRAINT).
+# mypy 2.5.0 rejects sqlglotc 30.22.0's sources under mypyc. sqlglotc has no Python 3.10 wheel,
+# so every Python 3.10 install builds it from source and fails. Drop this pin once sqlglotc
+# publishes a release that compiles with mypy 2.5, or once these jobs run on Python 3.11+.
+mypy<2.5
