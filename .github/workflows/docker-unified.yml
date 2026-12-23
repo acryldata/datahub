@@ -24,6 +24,11 @@ on:
   # run of e2e-tests.yml call this workflow; it never starts a run on its own.
   workflow_call:
     inputs:
+      # The parent's dispatch: build without publishing. A direct dispatch of this
+      # workflow on master still publishes.
+      no_publish:
+        type: boolean
+        default: false
       playwright_mode:
         type: string
         default: ""
@@ -232,6 +237,7 @@ jobs:
           ENABLE_PUBLISH: >-
             ${{
                (github.event_name == 'release' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'push')  && github.ref == 'refs/heads/master'))
+               && !inputs.no_publish
                && ( secrets.ACRYL_DOCKER_USERNAME != '' && secrets.ACRYL_DOCKER_PASSWORD != '' )
             }}
         run: |
