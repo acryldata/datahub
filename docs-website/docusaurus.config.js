@@ -294,6 +294,7 @@ module.exports = {
     [
       "@docusaurus/preset-classic",
       {
+        sitemap: false, // Registered below so dates are added after the sitemap is written.
         docs: {
           lastVersion: "current",
           versions: {
@@ -368,6 +369,7 @@ module.exports = {
     ],
   ],
   plugins: [
+    ...(process.env.NODE_ENV === "production" ? [require.resolve("./scripts/add-sitemap-lastmod")] : []),
     [
       '@docusaurus/plugin-client-redirects',
       {
