@@ -25,9 +25,7 @@ IGNORED_WORKFLOWS = {
     "Create Linear Ticket for PR & Issue Review",
     "PR Comment",
     "PR Docs Impact Check",
-    "Pull Request Labeler",
-    # docker-unified.yml uses workflow_dispatch only in this fork to prevent OSS publishing
-    "Docker Build, Scan, Test",
+    "Pull Request Labeler"
 }
 
 # Workflows that are intentionally listed in post-workflow-actions.yml but only have
@@ -38,8 +36,6 @@ ALLOWED_NON_PR_WORKFLOWS = {
     "Docker Build, Scan, Test",
     # docker-free-e2e.yml: dispatch runs; PRs and pushes go through E2E Tests.
     "Docker-free E2E",
-    # e2e-tests.yml: workflow_dispatch only in this fork (no Docker build / E2E on push or PR).
-    "E2E Tests",
     "Nightly Docker Test",
     "Release Tests",
     "Release Validation",
@@ -135,7 +131,7 @@ def main() -> int:
                 print(f"WARNING: {workflow_file.name} has a push/PR trigger but no 'name' field")
 
     missing = expected - listed
-    extra = (listed - expected) - IGNORED_WORKFLOWS - ALLOWED_NON_PR_WORKFLOWS
+    extra = (listed - expected) - ALLOWED_NON_PR_WORKFLOWS
 
     if is_ci:
         markdown = _markdown_output(missing, extra, listed)
