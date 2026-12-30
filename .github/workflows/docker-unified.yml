@@ -1,7 +1,4 @@
 name: Docker Build, Scan, Test
-#### IMPORTANT ####
-#### THIS IS A CHANGE TO PREVENT OSS QUICKSTART INSTABILITY, DO NOT OVERWRITE THIS CHANGE IN MERGES ####
-#### IMPORTANT ####
 on:
   workflow_dispatch:
     inputs:
@@ -20,8 +17,9 @@ on:
         required: false
         default: "nomic-embed-text"
         type: string
-  # Fork: no push/pull_request/release triggers. workflow_call only lets a manual
-  # run of e2e-tests.yml call this workflow; it never starts a run on its own.
+  # PRs, pushes, releases and the parent's dispatch reach this workflow through
+  # e2e-tests.yml, which classifies the PR once (smart testing) and passes the
+  # classifier's outputs here. github.event_name stays the caller's event.
   workflow_call:
     inputs:
       # The parent's dispatch: build without publishing. A direct dispatch of this
@@ -56,9 +54,6 @@ on:
       classifier_duration_s:
         type: string
         default: ""
-#### IMPORTANT ####
-#### END CHANGES ####
-#### IMPORTANT ####
 
 # No concurrency group: e2e-tests.yml owns PR cancellation, and release and
 # dispatch runs were never grouped. Inside a called workflow github.workflow is

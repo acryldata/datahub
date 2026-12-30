@@ -4,11 +4,14 @@
 # (docker-free-e2e.yml). Dispatch docker-unified.yml or docker-free-e2e.yml directly
 # to run one lane with its own tuning inputs.
 name: E2E Tests
-#### IMPORTANT ####
-#### THIS IS A CHANGE TO PREVENT OSS QUICKSTART INSTABILITY, DO NOT OVERWRITE THIS CHANGE IN MERGES ####
-#### Fork: no push/pull_request/release/schedule triggers, so the fork does not build Docker images or run E2E on its own. ####
-#### IMPORTANT ####
 on:
+  # Both lanes. docker-unified sees the release event, so it publishes the release images.
+  release:
+    types: [published]
+  # Docker-free lane only, full suite: the post-merge signal for that stack and the runs
+  # update-test-weights.yml harvests. 08:00 IST, off the minute-0 queue.
+  schedule:
+    - cron: "30 2 * * *"
   # Full suites on the chosen lanes. The Docker lane does not publish images here.
   workflow_dispatch:
     inputs:
@@ -17,9 +20,77 @@ on:
         type: choice
         options: [both, docker, docker-free]
         default: both
-#### IMPORTANT ####
-#### END CHANGES ####
-#### IMPORTANT ####
+  push:
+    branches:
+      - master
+      - releases/**
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**.md"
+      - "!.github/**"
+      - ".github/workflows/e2e-tests.yml"
+      - ".github/workflows/docker-unified.yml"
+      - ".github/workflows/docker-free-e2e.yml"
+      - ".github/actions/docker-free-stack"
+      - ".github/scripts/send_failed_tests_to_posthog.py"
+      - ".github/scripts/send_smart_selection_to_posthog.py"
+      # Smart-testing classifier, selection and batch planning (pytest wiring).
+      - ".github/smart-testing/**"
+      - "!.github/smart-testing/**.md"
+      - ".github/scripts/docker_helpers.sh"
+      - ".github/scripts/resolve_image_builds.sh"
+      - ".github/scripts/test_resolve_image_builds.sh"
+      - ".github/workflows/resusable-playwright-tests.yml"
+      - ".github/workflows/reusable-playwright-report.yml"
+      - ".github/scripts/plan_playwright_tier.py"
+      - ".github/scripts/split_playwright_tests.py"
+      - ".github/scripts/utils/test_sharding.py"
+      - ".github/actions/ci-optimization"
+      - ".github/actions/restore-dependency-caches"
+      - ".github/actions/configure-fast-apt-mirror"
+      - ".github/scripts/check_python_package.py"
+      - ".github/scripts/parse_failed_pytest_tests.py"
+      - ".github/scripts/docker_logs.sh"
+      - ".github/actions/smoke-test-retry"
+      - ".github/actions/report-test-results/**"
+  pull_request:
+    # labeled: adding docker-free:pytests or docker-free:playwright starts the Docker-free
+    # lane (see docker_free).
+    # ready_for_review: draft PRs skip every lane (see setup), so run them once the PR is ready.
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    branches:
+      - "**"
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**.md"
+      - "!.github/**"
+      - ".github/workflows/e2e-tests.yml"
+      - ".github/workflows/docker-unified.yml"
+      - ".github/workflows/docker-free-e2e.yml"
+      - ".github/actions/docker-free-stack"
+      - ".github/scripts/send_failed_tests_to_posthog.py"
+      - ".github/scripts/send_smart_selection_to_posthog.py"
+      # Smart-testing classifier, selection and batch planning (pytest wiring).
+      - ".github/smart-testing/**"
+      - "!.github/smart-testing/**.md"
+      - ".github/scripts/docker_helpers.sh"
+      - ".github/scripts/resolve_image_builds.sh"
+      - ".github/scripts/test_resolve_image_builds.sh"
+      - ".github/workflows/resusable-playwright-tests.yml"
+      - ".github/workflows/reusable-playwright-report.yml"
+      - ".github/scripts/plan_playwright_tier.py"
+      - ".github/scripts/split_playwright_tests.py"
+      - ".github/scripts/utils/test_sharding.py"
+      - ".github/actions/ci-optimization"
+      - ".github/actions/restore-dependency-caches"
+      - ".github/actions/configure-fast-apt-mirror"
+      - ".github/scripts/check_python_package.py"
+      - ".github/scripts/parse_failed_pytest_tests.py"
+      - ".github/scripts/docker_logs.sh"
+      - ".github/actions/smoke-test-retry"
+      - ".github/actions/report-test-results/**"
 
 concurrency:
   # Using `github.run_id` (unique val) instead of `github.ref` here
